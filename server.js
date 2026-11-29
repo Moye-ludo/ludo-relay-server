@@ -6,7 +6,7 @@ const wss = new WebSocket.Server({ port }, () => {
 });
 
 let waitingPlayer = null;
-const onlineUsers = new Map(); // normalizedUsername -> { ws, displayName }
+const onlineUsers = new Map(); // normalizedUsername -> WebSocket
 
 function normalizeName(name) {
 	return String(name || '').trim().toLowerCase();
@@ -18,7 +18,19 @@ function sendJson(ws, payload) {
 	}
 }
 
+function clearWaitingIfMatch(ws) {
+	if (waitingPlayer === ws) {
+		waitingPlayer = null;
+	}
+}
+
 function startMatchPair(p0, p1) {
+	clearWaitingIfMatch(p0);
+	clearWaitingIfMatch(p1);
+
+	p0.pendingChallengeFrom = null;
+	p1.pendingChallengeFrom = null;
+
 	p0.player_id = 0;
 	p1.player_id = 1;
 	p0.opponent = p1;
@@ -84,9 +96,22 @@ wss.on('connection', (ws) => {
 			if (!norm) {
 				return;
 			}
+
+			// If this socket was previously registered under another name, remove the old key
+			if (ws.normalizedUsername && ws.normalizedUsername !== norm && onlineUsers.get(ws.normalizedUsername) === ws) {
+				onlineUsers.delete(ws.normalizedUsername);
+			}
+
+			// Close any prior duplicate socket for the same username if it is no longer open
+			const existingWs = onlineUsers.get(norm);
+			if (existingWs && existingWs !== ws && existingWs.readyState !== WebSocket.OPEN) {
+				onlineUsers.delete(norm);
+			}
+
 			ws.username = cleanName;
 			ws.normalizedUsername = norm;
 			onlineUsers.set(norm, ws);
+			console.log(`Registered '${cleanName}' (${norm}). Online users:`, Array.from(onlineUsers.keys()));
 			sendJson(ws, { type: 'REGISTER_OK', username: cleanName });
 			return;
 		}
@@ -100,6 +125,8 @@ wss.on('connection', (ws) => {
 			const targetClean = String(data.target || '').trim();
 			const targetNorm = normalizeName(targetClean);
 			const senderName = ws.username || 'Player';
+
+			console.log(`Challenge from '${senderName}' to '${targetClean}' (${targetNorm}). Online users:`, Array.from(onlineUsers.keys()));
 
 			if (!targetNorm) {
 				sendJson(ws, { type: 'STATUS_MSG', message: 'Please enter a valid username.' });
@@ -149,13 +176,6 @@ wss.on('connection', (ws) => {
 				return;
 			}
 
-			if (waitingPlayer === ws) {
-				waitingPlayer = null;
-			}
-			if (waitingPlayer === challengerWs) {
-				waitingPlayer = null;
-			}
-
 			startMatchPair(challengerWs, ws);
 			return;
 		}
@@ -169,11 +189,10 @@ wss.on('connection', (ws) => {
 	ws.on('close', () => {
 		if (ws.normalizedUsername && onlineUsers.get(ws.normalizedUsername) === ws) {
 			onlineUsers.delete(ws.normalizedUsername);
+			console.log(`Unregistered '${ws.username}' (${ws.normalizedUsername}). Online users:`, Array.from(onlineUsers.keys()));
 		}
 
-		if (waitingPlayer === ws) {
-			waitingPlayer = null;
-		}
+		clearWaitingIfMatch(ws);
 
 		if (ws.opponent) {
 			sendJson(ws.opponent, { type: 'DISCONNECTED' });
